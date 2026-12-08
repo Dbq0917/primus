@@ -5,6 +5,7 @@ var PrimusError = require('./errors').PrimusError
   , Transformer = require('./transformer')
   , log = require('diagnostics')('primus')
   , Spark = require('./spark')
+  , latency = require('./plugins/latency')
   , fuse = require('fusing')
   , fs = require('fs')
   , vm = require('vm');
@@ -35,6 +36,18 @@ function Primus(server, options) {
   options.pingInterval = 'pingInterval' in options    // Heartbeat interval.
     ? options.pingInterval
     : 30000;
+
+  //
+  // Heartbeat round trip time observability is opt in. When it is not enabled
+  // the wire protocol and liveness behaviour remain exactly as before. The
+  // probe timeout is validated up front so a zero or fractional deployment
+  // configuration rejects the constructor instead of failing at runtime.
+  //
+  options.latency = 'latency' in options ? options.latency : false;
+
+  if (options.latency && 'latencyProbeTimeout' in options) {
+    latency.duration(options.latencyProbeTimeout, 'latencyProbeTimeout');
+  }
 
   if ('timeout' in options) {
     throw new PrimusError('The `timeout` option has been removed', this);
@@ -123,6 +136,15 @@ function Primus(server, options) {
     for (key in options.plugin) {
       this.plugin(key, options.plugin[key]);
     }
+  }
+
+  //
+  // Enable the built in, server-only heartbeat latency plugin. It reuses the
+  // existing ping/pong packets and does not alter the protocol, so old clients
+  // and deployments that leave `latency` disabled are unaffected.
+  //
+  if (options.latency) {
+    this.plugin('latency', latency);
   }
 
   //

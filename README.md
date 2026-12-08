@@ -124,6 +124,8 @@ parser              | Message encoder for all communication     | `JSON`
 transformer         | The transformer we should use internally  | `websockets`
 plugin              | The plugins that should be applied        | `{}`
 pingInterval        | Interval at which heartbeats are sent     | `30000`
+latency             | Collect per-connection heartbeat round trip time | `false`
+latencyProbeTimeout | Default `spark.probe()` timeout in milliseconds | `5000`
 global              | Set a custom client class / global name   | `Primus`
 compression         | Use permessage-deflate / HTTP compression | `false`
 maxLength           | Maximum allowed packet size, in bytes     | `10485760`
@@ -151,6 +153,47 @@ these options are overriden by Primus.
 The `pingInterval` option specifies the interval at which heartbeats are
 transmitted. It is possible to completely disable the heartbeats by setting the
 value of the `pingInterval` option to `false`.
+
+The `latency` option enables server side heartbeat round trip time (RTT)
+observability. It is opt in and strictly additive: when it is not enabled (the
+default) Primus behaves exactly as before and sends the exact same heartbeat
+packets. Because it reuses the existing `primus::ping::<timestamp>` and
+`primus::pong::<timestamp>` packets, no client change is required and older
+clients keep working unchanged.
+
+When enabled, every connection exposes the latency of its most recent
+heartbeat in milliseconds on `spark.latency` (`null` until the first matching
+pong arrives). Each connection keeps a single reading that is overwritten in
+place, so the memory cost is constant per connection and does not grow with
+the number of messages. A pong is only counted when its timestamp matches a
+ping currently in flight; late or duplicated receipts are discarded and can
+never distort the reading.
+
+```js
+var primus = new Primus(server, {
+  latency: true,
+  latencyProbeTimeout: 5000
+});
+
+primus.on('connection', function (spark) {
+  //
+  // Probe this single connection on demand. The callback receives either the
+  // measured round trip time or an explicit timeout error; it never hangs.
+  //
+  spark.probe(function (err, rtt) {
+    if (err) return console.error('probe failed', err.message);
+    console.log(spark.id, 'round trip', rtt, 'ms');
+  });
+
+  // A custom timeout (positive integer milliseconds) can be supplied.
+  spark.probe(2000, function (err, rtt) {});
+});
+```
+
+`latencyProbeTimeout` and the optional `spark.probe(timeout)` argument must be
+positive integer milliseconds. `0`, fractional and otherwise invalid values are
+rejected by the constructor (or by `probe`) up front instead of failing
+silently at runtime.
 
 The `idGenerator` option can be used to define a function which will be called
 to set each [`spark.id`](#sparkid). The generator function should return
