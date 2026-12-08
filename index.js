@@ -9,6 +9,9 @@ var PrimusError = require('./errors').PrimusError
   , fs = require('fs')
   , vm = require('vm');
 
+var u2028 = /\u2028/g
+  , u2029 = /\u2029/g;
+
 /**
  * Primus is a universal wrapper for real-time frameworks that provides a common
  * interface for server and client interaction.
@@ -452,8 +455,70 @@ Primus.readable('heartbeat', function heartbeat() {
  * @api public
  */
 Primus.readable('write', function write(data) {
+  //
+  // Without per-connection outgoing transformers every connection receives the
+  // exact same encoded packet. Encode it once and share the result across the
+  // whole fan-out instead of serializing the same snapshot once per spark.
+  // Deployments that registered an outgoing rewrite keep the original
+  // per-connection pipeline so each spark sees its own transformed payload.
+  //
+  if (this.transformers.outgoing.length === 0) {
+    this._broadcastShared(data);
+    return this;
+  }
+
   this.forEach(function forEach(spark) {
     spark.write(data);
+  });
+
+  return this;
+});
+
+/**
+ * Encode a broadcast payload once and fan the shared packet out to every
+ * active connection. Empty packets are dropped and closed connections are
+ * skipped so nothing is enqueued onto a dead spark.
+ *
+ * @param {Mixed} data The data that needs to be encoded.
+ * @returns {Primus}
+ * @api private
+ */
+Primus.readable('_broadcastShared', function _broadcastShared(data) {
+  var primus = this;
+
+  this.encoder(data, function encoded(err, packet) {
+    if (err) {
+      log('failed to encode broadcast data: %s', err && err.message);
+      return;
+    }
+
+    //
+    // A falsy packet means there is nothing to send; mirrors the `!packet`
+    // guard in `Spark#_write` so empty messages are never broadcast.
+    //
+    if (!packet) return;
+
+    //
+    // Apply the U+2028/U+2029 workaround from `Spark#_write` once for the
+    // shared packet instead of repeating the scan and replacement per
+    // connection.
+    //
+    if ('string' === typeof packet) {
+      if (~packet.indexOf('\u2028')) packet = packet.replace(u2028, '\\u2028');
+      if (~packet.indexOf('\u2029')) packet = packet.replace(u2029, '\\u2029');
+    }
+
+    for (var id in primus.connections) {
+      var spark = primus.connections[id];
+
+      //
+      // The connection may have been removed or already closed; never write to
+      // a dead spark.
+      //
+      if (!spark || Spark.CLOSED === spark.readyState) continue;
+
+      spark.emit('outgoing::data', packet);
+    }
   });
 
   return this;
